@@ -5,6 +5,7 @@ import os from "os";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import { handleUpload } from "@vercel/blob/client";
+import { put, del } from "@vercel/blob";
 import { adminDelete, adminGet, adminPut } from "./firebaseAdmin";
 
 dotenv.config();
@@ -189,6 +190,107 @@ app.post("/api/grader/scan-v17", requireAdmin, async (req, res) => {
       : (err?.message || "Không thể OCR bài làm qua AI Gateway.");
     res.status(502).json({ success: false, engine: "v17-ai-gateway", error: message });
   }
+});
+
+
+app.get("/api/grader/self-test-v17", requireAdmin, async (_req, res) => {
+  const result: any = {
+    success: false,
+    version: "v17-grader-gateway",
+    checks: {
+      blob: false,
+      gateway: false,
+      parser: false,
+      firebase: false,
+    },
+  };
+
+  let selfTestBlobUrl = "";
+  const firebasePath = `graderSelfTests/${Date.now()}`;
+
+  try {
+    // 1) Blob write/read/delete
+    const blob = await put(
+      `grader-v17/self-test-${Date.now()}.txt`,
+      "EDUTEST_V17_BLOB_OK",
+      { access: "public", addRandomSuffix: true }
+    );
+    selfTestBlobUrl = blob.url;
+    const blobRead = await fetch(blob.url);
+    const blobText = await blobRead.text();
+    if (!blobRead.ok || blobText !== "EDUTEST_V17_BLOB_OK") {
+      throw new Error("Blob V17 ghi được nhưng đọc lại không khớp.");
+    }
+    result.checks.blob = true;
+
+    // 2) AI Gateway auth/routing
+    const token = String(process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN || "").trim();
+    if (!token) throw new Error("Thiếu AI Gateway/OIDC token.");
+
+    const gatewayResp = await fetch("https://ai-gateway.vercel.sh/v1/responses", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "google/gemini-3.6-flash",
+        input: "Return exactly this JSON and nothing else: {\"ok\":true}",
+        providerOptions: {
+          gateway: {
+            models: ["openai/gpt-6-astra", "anthropic/claude-sonnet-5"],
+          },
+        },
+      }),
+    });
+    const gatewayJson: any = await gatewayResp.json().catch(() => null);
+    if (!gatewayResp.ok) {
+      throw new Error(gatewayJson?.error?.message || `AI Gateway HTTP ${gatewayResp.status}`);
+    }
+    const gatewayText = extractGatewayText(gatewayJson);
+    if (!gatewayText || !gatewayText.includes("ok")) {
+      throw new Error("AI Gateway phản hồi nhưng nội dung self-test không hợp lệ.");
+    }
+    result.checks.gateway = true;
+    result.gatewayModel = gatewayJson?.model || gatewayJson?.response?.model || null;
+
+    // 3) Parser/scoring input contract, without another AI call.
+    const parsed = await scanPaperMarkings(
+      { data: "", mimeType: "image/png" },
+      async () => JSON.stringify({
+        studentName: "SELF TEST",
+        studentClass: "TEST",
+        sbd: "000001",
+        examCode: "999",
+        part1: [{ question: 1, selected: "A" }],
+        part2: [{ question: 1, a: "Đ", b: "S", c: "Đ", d: "S" }],
+        part3: [{ question: 1, value: "5" }],
+      })
+    );
+    if (parsed.part1?.[1] !== "A" || parsed.part2?.[1]?.a !== "Đ" || parsed.part3?.[1] !== "5") {
+      throw new Error("Parser V17 không giữ đúng dữ liệu các phần.");
+    }
+    result.checks.parser = true;
+
+    // 4) Firebase durable write/read/delete
+    const payload = { ok: true, at: new Date().toISOString() };
+    await adminPut(firebasePath, payload);
+    const stored = await adminGet(firebasePath);
+    if (!stored?.ok) throw new Error("Firebase V17 ghi được nhưng đọc lại thất bại.");
+    await adminDelete(firebasePath);
+    result.checks.firebase = true;
+
+    result.success = Object.values(result.checks).every(Boolean);
+    res.status(result.success ? 200 : 500).json(result);
+  } catch (err: any) {
+    try { if (selfTestBlobUrl) await del(selfTestBlobUrl); } catch {}
+    try { await adminDelete(firebasePath); } catch {}
+    result.error = err?.message || String(err);
+    res.status(500).json(result);
+    return;
+  }
+
+  try { if (selfTestBlobUrl) await del(selfTestBlobUrl); } catch {}
 });
 
 app.get("/api/system-status", (req, res) => {
